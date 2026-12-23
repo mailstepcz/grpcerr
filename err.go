@@ -4,10 +4,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mailstepcz/serr"
 	"github.com/maypok86/otter/v2"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -16,6 +18,21 @@ import (
 type Convertible interface {
 	error
 	GRPCErrorCode() codes.Code
+}
+
+// ErrorCode is a machine-readable code of an error for the client, such as INVALID_FOREIGN_KEY.
+type ErrorCode string
+
+// ErrorCodeDomain is the Domain of the google.rpc.ErrorInfo detail that carries an [ErrorCode];
+// ErrorCodeOf ignores an ErrorInfo of any other domain, such as one passed on from an outside API.
+const ErrorCodeDomain = "mailstep.run"
+
+// ErrorCoder is an error carrying an [ErrorCode]; Convert sends the code as the Reason of a google.rpc.ErrorInfo
+// status detail. The method returns an [ErrorCode], not a string, so the ErrorCode() string of AWS SDK errors
+// doesn't reach the client.
+type ErrorCoder interface {
+	error
+	ErrorCode() ErrorCode
 }
 
 // ConvertibleError is an error convertible into a gRPC error.
@@ -70,25 +87,48 @@ var (
 // message, that message is used as the gRPC status message — the technical
 // chain stays available via the returned error's OriginalError() for logging
 // and Sentry. Without a user message, the message is err.Error() — identical
-// to legacy behavior.
+// to legacy behavior. Invalid UTF-8 in the message becomes U+FFFD. The first
+// ErrorCoder in the chain adds its code as a google.rpc.ErrorInfo detail, read
+// back with ErrorCodeOf; a code received in a gRPC status from another service
+// is not passed on.
 func Convert(err error) error {
 	msg := serr.ExtractUserMessage(err)
 	if len(msg) == 0 {
 		msg = err.Error()
 	}
+	// a status with details travels as a marshalled proto, which rejects invalid UTF-8 and would drop the details;
+	// every message gets it, so the message reads the same with or without a code
+	msg = strings.ToValidUTF8(msg, "\uFFFD")
 
-	if c, ok := getGRPCCode(err); ok {
-		return &convertedError{grpcErr: status.Error(c, msg), original: err}
+	st := status.New(statusCode(err), msg)
+	if coder, ok := errors.AsType[ErrorCoder](err); ok && coder.ErrorCode() != "" {
+		// WithDetails fails only on codes.OK or a detail that doesn't marshal; the status without the code still holds
+		if withCode, detailsErr := st.WithDetails(&errdetails.ErrorInfo{Reason: string(coder.ErrorCode()), Domain: ErrorCodeDomain}); detailsErr == nil {
+			st = withCode
+		}
 	}
 
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return &convertedError{grpcErr: status.Error(codes.NotFound, msg), original: err}
-	case serr.IsCanceled(err):
-		return &convertedError{grpcErr: status.Error(codes.Canceled, msg), original: err}
+	return &convertedError{grpcErr: st.Err(), original: err}
+}
+
+// ErrorCodeOf returns the [ErrorCode] of err: the non-empty code of the first [ErrorCoder] in its chain, else the Reason of
+// the google.rpc.ErrorInfo detail with [ErrorCodeDomain] of a gRPC status in its chain (an error received from
+// another service), else "".
+func ErrorCodeOf(err error) ErrorCode {
+	if coder, ok := errors.AsType[ErrorCoder](err); ok && coder.ErrorCode() != "" {
+		return coder.ErrorCode()
 	}
 
-	return &convertedError{grpcErr: status.Error(codes.Internal, msg), original: err}
+	st, ok := status.FromError(err)
+	if !ok {
+		return ""
+	}
+	for _, detail := range st.Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.GetDomain() == ErrorCodeDomain {
+			return ErrorCode(info.GetReason())
+		}
+	}
+	return ""
 }
 
 // OriginalErrorer is implemented by errors returned from Convert. It exposes
@@ -124,6 +164,21 @@ func (e *convertedError) GRPCStatus() *status.Status { s, _ := status.FromError(
 // OriginalError returns the original (rich) error passed to Convert, with its
 // full chain preserved - for use in logging and observability.
 func (e *convertedError) OriginalError() error { return e.original }
+
+func statusCode(err error) codes.Code {
+	if c, ok := getGRPCCode(err); ok {
+		return c
+	}
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return codes.NotFound
+	case serr.IsCanceled(err):
+		return codes.Canceled
+	}
+
+	return codes.Internal
+}
 
 func getGRPCCode(err error) (codes.Code, bool) {
 	if c, ok := codeCache.GetIfPresent(err); ok {

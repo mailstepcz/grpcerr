@@ -9,8 +9,17 @@ import (
 	"github.com/google/uuid"
 	"github.com/mailstepcz/serr"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	invalidForeignKeyCode ErrorCode = "INVALID_FOREIGN_KEY"
+	// codedErrorText differs from the code, so a test tells the message from the code.
+	codedErrorText = "referenced entity does not exist"
 )
 
 func TestConvert(t *testing.T) {
@@ -225,3 +234,103 @@ func TestConvertCanceled(t *testing.T) {
 		req.Equal(codes.Internal, status.Code(Convert(serr.Wrap("listing timelogs", errors.New("boom")))))
 	})
 }
+
+func TestConvertSendsErrorCodeOverTheWire(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         error
+		wantMessage string
+	}{
+		{
+			name:        "error without a user message",
+			err:         serr.Wrap("inserting", codedError{code: invalidForeignKeyCode}, serr.String("field", "parcelId")),
+			wantMessage: "inserting: " + codedErrorText + " field=parcelId",
+		},
+		{
+			name:        "user message with invalid UTF-8",
+			err:         serr.WithUserMessage(codedError{code: invalidForeignKeyCode}, "barcode P\xffG is invalid"),
+			wantMessage: "barcode P\uFFFDG is invalid",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := require.New(t)
+
+			received := sendOverTheWire(t, Convert(tc.err))
+
+			req.Equal(codes.InvalidArgument, status.Code(received))
+			req.Equal(tc.wantMessage, status.Convert(received).Message())
+			req.Equal(invalidForeignKeyCode, ErrorCodeOf(received))
+			req.Equal(invalidForeignKeyCode, ErrorCodeOf(serr.Wrap("calling service", received)))
+		})
+	}
+}
+
+func TestErrorCodeOfReadsTheErrorItself(t *testing.T) {
+	req := require.New(t)
+
+	req.Equal(invalidForeignKeyCode, ErrorCodeOf(serr.Wrap("inserting", codedError{code: invalidForeignKeyCode})))
+}
+
+func TestErrorCodeOfIgnoresErrorInfoOfAnotherDomain(t *testing.T) {
+	req := require.New(t)
+
+	st, err := status.New(codes.PermissionDenied, "Try again").WithDetails(&errdetails.ErrorInfo{Reason: "SERVICE_DISABLED", Domain: "googleapis.com"})
+	req.NoError(err)
+
+	req.Empty(ErrorCodeOf(sendOverTheWire(t, st.Err())))
+}
+
+func TestConvertWithoutErrorCodeSendsNoDetails(t *testing.T) {
+	req := require.New(t)
+
+	received := sendOverTheWire(t, Convert(awsLikeError{code: "AccessDenied"}))
+
+	req.Empty(status.Convert(received).Details())
+	req.Empty(ErrorCodeOf(received))
+}
+
+func TestConvertWithAnEmptyErrorCodeSendsNoDetails(t *testing.T) {
+	req := require.New(t)
+
+	received := sendOverTheWire(t, Convert(codedError{code: ""}))
+
+	req.Empty(status.Convert(received).Details())
+}
+
+func TestErrorCodeOfSkipsAnEmptyErrorCode(t *testing.T) {
+	req := require.New(t)
+
+	received := sendOverTheWire(t, Convert(codedError{code: invalidForeignKeyCode}))
+
+	req.Equal(invalidForeignKeyCode, ErrorCodeOf(errors.Join(codedError{code: ""}, received)))
+}
+
+// sendOverTheWire marshals the status of err like the gRPC transport does for a status with details and returns what
+// the client gets.
+func sendOverTheWire(t *testing.T, err error) error {
+	t.Helper()
+
+	b, marshalErr := proto.Marshal(status.Convert(err).Proto())
+	require.NoError(t, marshalErr)
+	received := new(spb.Status)
+	require.NoError(t, proto.Unmarshal(b, received))
+	return status.FromProto(received).Err()
+}
+
+type codedError struct {
+	code ErrorCode
+}
+
+func (e codedError) Error() string             { return codedErrorText }
+func (e codedError) ErrorCode() ErrorCode      { return e.code }
+func (e codedError) GRPCErrorCode() codes.Code { return codes.InvalidArgument }
+
+// awsLikeError has the ErrorCode method of the AWS SDK errors, which must not leak to the client.
+type awsLikeError struct {
+	code string
+}
+
+func (e awsLikeError) Error() string     { return "api error " + e.code + ": request refused" }
+func (e awsLikeError) ErrorCode() string { return e.code }
