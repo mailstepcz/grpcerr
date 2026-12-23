@@ -1,9 +1,9 @@
 # grpcerr
 
-Go support for gRPC error codes. Lets domain errors carry a `codes.Code` and an
-optional user-facing message, then converts them into proper gRPC status errors
-at the service boundary while keeping the original error chain available for
-logging and observability.
+Go support for gRPC error codes. Lets domain errors carry a `codes.Code`, an
+optional user-facing message and an optional machine-readable error code, then
+converts them into proper gRPC status errors at the service boundary while
+keeping the original error chain available for logging and observability.
 
 ## Install
 
@@ -18,7 +18,11 @@ go get github.com/mailstepcz/grpcerr
 - Call `Convert` once at the gRPC handler boundary to turn a domain error into a
   `*status.Status`-bearing error.
 - The wire-level status message is the user-friendly message extracted via
-  `serr.ExtractUserMessage` when present, otherwise `err.Error()`.
+  `serr.ExtractUserMessage` when present, otherwise `err.Error()`. Invalid
+  UTF-8 in it becomes U+FFFD: a status with details travels as a marshalled
+  proto, which rejects invalid UTF-8, and gRPC would drop the details.
+- An error implementing `ErrorCoder` also sends its `ErrorCode`, which the
+  client reads with `ErrorCodeOf`.
 - The original (rich) error chain is preserved — `errors.Is`/`errors.As` keep
   working, and `Original` (or the `OriginalErrorer` interface) exposes it for
   logging.
@@ -75,6 +79,38 @@ domain := serr.WithUserMessage(
 return nil, grpcerr.Convert(domain)
 ```
 
+### Sending an error code to the client
+
+An error implementing `ErrorCoder` gives the client a machine-readable
+`ErrorCode` next to the message, such as `INVALID_FOREIGN_KEY`, so the client
+tells errors apart without parsing the message.
+
+- `Convert` sends the code of the first `ErrorCoder` in the chain as the
+  `Reason` of a `google.rpc.ErrorInfo` status detail with the domain
+  `ErrorCodeDomain`. An empty code sends no detail.
+- `ErrorCodeOf` reads the code back: from an `ErrorCoder` in the chain, else
+  from that detail of a gRPC status in the chain — an error received from
+  another service. An `ErrorInfo` of another domain is ignored.
+- A code received from another service is not passed on: `Convert` sends only
+  the code of an `ErrorCoder`, so a service maps a received error to an error of
+  its own to send a code.
+- `ErrorCoder.ErrorCode` returns `ErrorCode`, not `string`, so the
+  `ErrorCode() string` of AWS SDK errors doesn't reach the client.
+
+```go
+type invalidForeignKeyError struct{}
+
+func (invalidForeignKeyError) Error() string                { return "referenced entity does not exist" }
+func (invalidForeignKeyError) ErrorCode() grpcerr.ErrorCode { return "INVALID_FOREIGN_KEY" }
+func (invalidForeignKeyError) GRPCErrorCode() codes.Code    { return codes.InvalidArgument }
+
+// server side: status InvalidArgument with the code in an ErrorInfo detail
+return nil, grpcerr.Convert(serr.Wrap("inserting action log", invalidForeignKeyError{}))
+
+// client side
+grpcerr.ErrorCodeOf(err) // "INVALID_FOREIGN_KEY"
+```
+
 ### Accessing the original error in interceptors
 
 ```go
@@ -90,6 +126,8 @@ chain) implements `OriginalErrorer`; otherwise it returns `err` unchanged.
 - `Wrap(msg string, err error, code codes.Code, attrs ...serr.Attributed) ConvertibleError`
 - `Convert(err error) error` — produces an error whose `GRPCStatus()` carries
   the resolved code and message; `Unwrap()` returns the original chain.
+  Invalid UTF-8 in the message becomes U+FFFD. Only the code of an
+  `ErrorCoder` is sent, never one received from another service.
 - `Convertible` — interface for any error that can report its own
   `GRPCErrorCode()`. Wrapped errors (`Unwrap() error` and `Unwrap() []error`)
   are traversed automatically.
@@ -97,6 +135,13 @@ chain) implements `OriginalErrorer`; otherwise it returns `err` unchanged.
   exposing the original (pre-conversion) chain via `OriginalError() error`.
 - `Original(err error) error` — returns `err`'s original chain if available,
   otherwise returns `err` unchanged.
+- `ErrorCode` — a machine-readable code of an error for the client.
+- `ErrorCoder` — interface for an error that carries an `ErrorCode` via
+  `ErrorCode() ErrorCode`; `Convert` sends it as a `google.rpc.ErrorInfo`.
+- `ErrorCodeOf(err error) ErrorCode` — the code of the first `ErrorCoder` in
+  the chain, else the code of a gRPC status in the chain, `""` without one.
+- `ErrorCodeDomain` — the `Domain` of the `google.rpc.ErrorInfo` that carries
+  the code; `ErrorCodeOf` ignores an `ErrorInfo` of any other domain.
 
 ## Code resolution
 
